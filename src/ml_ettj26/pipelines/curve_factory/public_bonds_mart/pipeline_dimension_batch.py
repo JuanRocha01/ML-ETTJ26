@@ -9,6 +9,7 @@ from .nodes import (
 )
 from .nodes_dimension_batch import (
     build_public_bonds_curve_inputs_from_cashflow_dimension,
+    register_public_bonds_dimension_batch_views,
 )
 
 
@@ -52,6 +53,23 @@ def create_pipeline(**kwargs) -> Pipeline:
                     "mart_public_bonds_curve_calculation_failures_dimension_batch",
                 ],
                 name="build_public_bonds_curve_inputs_dimension_batch",
+            ),
+            node(
+                func=register_public_bonds_dimension_batch_views,
+                inputs={
+                    "duckdb_path": "params:duckdb.database_path",
+                    "views": (
+                        "params:public_bonds_curve_mart_dimension_batch.views"
+                    ),
+                    "curve_inputs": (
+                        "mart_public_bonds_curve_inputs_dimension_batch"
+                    ),
+                    "calculation_failures": (
+                        "mart_public_bonds_curve_calculation_failures_dimension_batch"
+                    ),
+                },
+                outputs=None,
+                name="register_public_bonds_dimension_batch_duckdb_views",
             ),
         ]
     )

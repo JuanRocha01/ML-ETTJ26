@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+import duckdb
 import pandas as pd
 from tqdm.auto import tqdm
 
@@ -16,6 +19,9 @@ from engine_product.pricing.cashflow_arrays import (
 
 from .nodes import as_date, get_row_value, normalize_rate, solver_method_value
 from .nodes_batch import finalize_curve_inputs, make_failure_row
+
+
+_VIEW_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass(frozen=True)
@@ -245,3 +251,51 @@ def build_public_bonds_curve_inputs_from_cashflow_dimension(
         )
 
     return finalize_curve_inputs(rows, failures)
+
+
+def register_public_bonds_dimension_batch_views(
+    duckdb_path: str,
+    views: dict[str, str],
+    curve_inputs: pd.DataFrame,
+    calculation_failures: pd.DataFrame,
+) -> None:
+    """
+    Register DuckDB views over the persisted dimension-batch Parquets.
+
+    The DataFrames are dependency inputs: Kedro only executes this node after
+    both upstream datasets have been calculated and saved by their catalog
+    entries. The views keep Parquet as the single persisted source of truth.
+    """
+    del curve_inputs, calculation_failures
+
+    if not views:
+        raise ValueError("No dimension-batch DuckDB views were configured")
+
+    database = Path(duckdb_path)
+    database.parent.mkdir(parents=True, exist_ok=True)
+
+    resolved_views: list[tuple[str, Path]] = []
+    for view_name, parquet_path in views.items():
+        if not _VIEW_NAME_PATTERN.fullmatch(view_name):
+            raise ValueError(f"Invalid DuckDB view name: {view_name!r}")
+
+        resolved_path = Path(parquet_path).resolve()
+        if not resolved_path.is_file():
+            raise FileNotFoundError(
+                f"Dimension-batch Parquet does not exist: {resolved_path}"
+            )
+        resolved_views.append((view_name, resolved_path))
+
+    with duckdb.connect(str(database)) as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            for view_name, resolved_path in resolved_views:
+                escaped_path = resolved_path.as_posix().replace("'", "''")
+                connection.execute(
+                    f'CREATE OR REPLACE VIEW "{view_name}" AS '
+                    f"SELECT * FROM read_parquet('{escaped_path}')"
+                )
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise

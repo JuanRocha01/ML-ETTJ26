@@ -283,6 +283,7 @@ SQL views
   -> resolve em batch
   -> calcula duration a partir dos pares
   -> salva mart otimizado e falhas
+  -> registra views DuckDB sobre os dois Parquets persistidos
 ```
 
 Diferenças principais:
@@ -293,6 +294,9 @@ Diferenças principais:
 - Não chama calendário para cada cashflow.
 - Usa arrays compactos por ISIN.
 - Agrega cashflows por data apenas para pricing.
+- Mantém Parquet como fonte única e expõe no DuckDB:
+  - `mart_public_bonds_curve_inputs_dimension_batch`;
+  - `mart_public_bonds_curve_calculation_failures_dimension_batch`.
 
 Esse é o desenho esperado para maior ganho de performance.
 

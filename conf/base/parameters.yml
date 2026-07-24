@@ -107,6 +107,11 @@ public_bonds_curve_mart:
     - sql/marts/public_bonds/01_mart_public_bonds_quotes_quality.sql
     - sql/marts/public_bonds/02_mart_public_bonds_curve_candidates_and_exclusions.sql
 
+public_bonds_curve_mart_dimension_batch:
+  views:
+    mart_public_bonds_curve_inputs_dimension_batch: data/04_feature/curve_factory/public_bonds/mart_public_bonds_curve_inputs_dimension_batch.parquet
+    mart_public_bonds_curve_calculation_failures_dimension_batch: data/04_feature/curve_factory/public_bonds/mart_public_bonds_curve_calculation_failures_dimension_batch.parquet
+
 public_bonds_cashflow_dimension:
   sql_files:
     - sql/03_refined/calendar.sql

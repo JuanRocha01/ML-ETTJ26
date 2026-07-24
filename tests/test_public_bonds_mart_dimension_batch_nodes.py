@@ -1,10 +1,12 @@
 from datetime import date, timedelta
 
+import duckdb
 import pandas as pd
 import pytest
 
 from ml_ettj26.pipelines.curve_factory.public_bonds_mart.nodes_dimension_batch import (
     build_public_bonds_curve_inputs_from_cashflow_dimension,
+    register_public_bonds_dimension_batch_views,
 )
 
 
@@ -196,3 +198,52 @@ def test_dimension_batch_node_returns_failure_when_isin_is_missing_from_dimensio
     assert len(failures) == 1
     assert failures.iloc[0]["calculation_error_type"] == "ValueError"
     assert "Cashflow dimension not found" in failures.iloc[0]["calculation_error_message"]
+
+
+def test_register_dimension_batch_views_reads_persisted_parquets(tmp_path):
+    curve_inputs = pd.DataFrame(
+        {
+            "ref_date": pd.to_datetime(["2026-01-02"]),
+            "isin": ["LTN1"],
+            "market_ytm": [0.10],
+        }
+    )
+    failures = pd.DataFrame(
+        {
+            "ref_date": pd.to_datetime(["2026-01-02"]),
+            "isin": ["FAILED1"],
+            "calculation_status": ["FAILED"],
+        }
+    )
+    curve_inputs_path = tmp_path / "curve_inputs.parquet"
+    failures_path = tmp_path / "failures.parquet"
+    database_path = tmp_path / "curves.duckdb"
+    curve_inputs.to_parquet(curve_inputs_path, index=False)
+    failures.to_parquet(failures_path, index=False)
+
+    register_public_bonds_dimension_batch_views(
+        duckdb_path=str(database_path),
+        views={
+            "mart_public_bonds_curve_inputs_dimension_batch": str(
+                curve_inputs_path
+            ),
+            "mart_public_bonds_curve_calculation_failures_dimension_batch": str(
+                failures_path
+            ),
+        },
+        curve_inputs=curve_inputs,
+        calculation_failures=failures,
+    )
+
+    with duckdb.connect(str(database_path), read_only=True) as connection:
+        registered_inputs = connection.sql(
+            "SELECT isin, market_ytm "
+            "FROM mart_public_bonds_curve_inputs_dimension_batch"
+        ).fetchall()
+        registered_failures = connection.sql(
+            "SELECT isin, calculation_status "
+            "FROM mart_public_bonds_curve_calculation_failures_dimension_batch"
+        ).fetchall()
+
+    assert registered_inputs == [("LTN1", 0.10)]
+    assert registered_failures == [("FAILED1", "FAILED")]
