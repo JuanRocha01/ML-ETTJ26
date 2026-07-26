@@ -78,10 +78,11 @@ def test_forward_test_handles_invalid_rates_and_overflow_in_log_domain(
     assert above["annualized_log_forward"] > 700.0
 
 
-def test_rolldown_selects_one_short_two_medium_and_one_long_point(
+def test_rolldown_transports_curve_at_four_configured_vertices(
     evaluation_sample,
 ) -> None:
-    outputs = RolldownCalculator().calculate(_context(evaluation_sample))
+    context = _context(evaluation_sample)
+    outputs = RolldownCalculator().calculate(context)
     result = outputs["rolldown_results"]
     assert len(result) == 4
     assert result["tenor_segment"].value_counts().to_dict() == {
@@ -91,5 +92,50 @@ def test_rolldown_selects_one_short_two_medium_and_one_long_point(
     }
     assert result["predicted_rate_d1_direct"].notna().all()
     assert result["predicted_rate_d1_taylor"].notna().all()
-    assert result["price_first_derivative"].lt(0.0).all()
+    assert "isin" not in result
+    assert not any(column.startswith("price_") for column in result)
+
+    row = result.loc[result["target_bd"].eq(5)].iloc[0]
+    rate_source = context.curve.lookup(
+        [row["ref_date"]], [row["source_tenor_bd"]]
+    )[0]
+    rate_one_day = context.curve.lookup([row["ref_date"]], [1])[0]
+    expected_log_discount = (
+        -(row["source_tenor_bd"] / 252.0) * np.log1p(rate_source)
+        + (1.0 / 252.0) * np.log1p(rate_one_day)
+    )
+    expected_rate = np.expm1(
+        -expected_log_discount * 252.0 / row["target_bd"]
+    )
+    assert row["predicted_rate_d1_direct"] == pytest.approx(
+        expected_rate
+    )
     assert len(outputs["rolldown_metrics"]) == 6
+    taylor_metrics = outputs["rolldown_metrics"].loc[
+        lambda frame: frame["prediction_method"].eq("taylor")
+    ]
+    assert taylor_metrics["taylor_transport_fidelity"].notna().all()
+
+
+def test_rolldown_is_independent_of_product_observations(
+    evaluation_sample,
+) -> None:
+    context = _context(evaluation_sample)
+    without_products = EvaluationContext(
+        methodology=context.methodology,
+        curve=context.curve,
+        ltn_observations=pd.DataFrame(),
+        swap_observations=pd.DataFrame(),
+        calendar=context.calendar,
+        parameters=context.parameters,
+    )
+    expected = RolldownCalculator().calculate(context)
+    actual = RolldownCalculator().calculate(without_products)
+    pd.testing.assert_frame_equal(
+        actual["rolldown_results"],
+        expected["rolldown_results"],
+    )
+    pd.testing.assert_frame_equal(
+        actual["rolldown_metrics"],
+        expected["rolldown_metrics"],
+    )

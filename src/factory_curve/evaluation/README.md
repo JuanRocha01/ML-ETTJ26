@@ -65,16 +65,40 @@ conversão para taxa efetiva não seria numericamente representável.
 
 ### Rolldown
 
-Para cada mês, seleciona-se um dia com observações LTN repetidas em D e no
-próximo dia útil: um ponto curto, dois médios e um longo, escolhidos pelos
-alvos configurados. A curva de D prevê D+1 no prazo `T-1`.
+O rolldown é um teste da curva calibrada, sem seleção de ISIN, preço ou outro
+dado de produto. Para cada mês, toma-se o primeiro par de curvas disponível em
+dias úteis consecutivos D e D+1. São avaliados quatro vértices fixos: um curto,
+dois médios e um longo, definidos nos parâmetros.
 
-São produzidas duas previsões:
+Se `P_D(t)` é o fator de desconto da curva em D para `t` dias úteis, o
+transporte exato por um dia, condicionado à curva de D, é:
 
-1. direta, usando exatamente `z_D(T-1)`;
-2. Taylor, aproximando `z_D(T-1)` com primeira e segunda derivadas centrais da
-   curva e convertendo a variação de taxa em preço com delta e convexidade
-   numéricos, também por diferenças centrais.
+```text
+P̂_D+1(t) = P_D(t + 1) / P_D(1)
+log P̂_D+1(t) = log P_D(t + 1) - log P_D(1)
+```
+
+A divisão por `P_D(1)` reancora o fator de desconto na nova data-base. A
+previsão direta usa `log P_D(t+1)` exatamente. A previsão de Taylor aproxima
+esse termo no espaço de log-desconto:
+
+```text
+log P_D(t + 1) ≈ log P_D(t) + g'(t) + 0,5 g''(t)
+```
+
+As derivadas são estimadas por diferenças centrais no passo configurado. As
+duas previsões são reconvertidas para taxa zero no mesmo vértice `t` e
+comparadas com a curva efetivamente calibrada em D+1.
+
+O erro direto mede a inovação da curva calibrada em D+1 frente ao cenário de
+forwards congelados em D; portanto, pode refletir movimento de mercado e ruído
+de calibração. Já a diferença `Taylor - direto` isola somente o erro da
+aproximação local de segunda ordem. A métrica
+`taylor_transport_fidelity` mede a fração da variação do transporte exato
+reproduzida por Taylor: valores próximos de 1 indicam que inclinação e
+curvatura locais explicam bem o rolldown mecânico; valores baixos ou negativos
+indicam que a expansão local não representa adequadamente esse deslocamento.
+Ela não mede quanto do movimento de mercado em D+1 foi previsto.
 
 ## Execução
 

@@ -52,7 +52,12 @@ def zero_coupon_price(
 
 
 class RepricingCalculator:
-    """Reprice LTN observations and zero-coupon equivalents of swap rates."""
+    """Product-level repricing, kept separate from curve-dynamics tests.
+
+    LTN observations are compared in price space, while swap quotations are
+    converted to zero-coupon equivalents. This calculator does not define the
+    rolldown of the calibrated curve.
+    """
 
     result_keys = (
         "repricing_errors",

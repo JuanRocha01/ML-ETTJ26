@@ -10,7 +10,12 @@ from .curves import DailyCurveMatrix
 
 @dataclass(frozen=True)
 class EvaluationContext:
-    """Immutable inputs shared by independent metric calculators."""
+    """Immutable inputs shared by independent evaluation calculators.
+
+    Product observations support rate-fit and repricing calculators. Curve
+    dynamics calculators, such as rolldown, use only the calibrated curve and
+    business calendar from this shared context.
+    """
 
     methodology: str
     curve: DailyCurveMatrix

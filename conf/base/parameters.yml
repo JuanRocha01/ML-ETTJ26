@@ -94,13 +94,10 @@ factory_curve_evaluation:
   maximum_forward_rate: 1.0
   rolldown_start_date: "2020-01-01"
   rolldown_end_date: "2026-12-31"
-  rolldown_short_end_bd: 504
-  rolldown_medium_end_bd: 1260
   rolldown_short_targets_bd: [252]
   rolldown_medium_targets_bd: [756, 1260]
   rolldown_long_targets_bd: [2520]
   curve_derivative_step_bd: 5
-  price_sensitivity_bump: 0.0001
 
 public_bonds_curve_mart:
   sql_files:

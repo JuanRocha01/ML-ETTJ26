@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 
 from .contracts import EvaluationContext
-from .repricing import zero_coupon_price
 
 
 @dataclass(frozen=True)
@@ -15,43 +14,57 @@ class RolldownTarget:
     target_bd: int
 
 
-def _repeated_ltn_pairs(
-    observations: pd.DataFrame,
+def _monthly_curve_pairs(
+    curve_dates: pd.DatetimeIndex,
     calendar: pd.DataFrame,
+    parameters: dict,
 ) -> pd.DataFrame:
-    ltn = observations.loc[
-        observations["instrument_type"].eq("LTN")
-    ].copy()
-    ltn["ref_date"] = pd.to_datetime(ltn["ref_date"]).dt.normalize()
+    required_columns = {"date", "is_business_day", "bd_index"}
+    missing = required_columns.difference(calendar.columns)
+    if missing:
+        columns = ", ".join(sorted(missing))
+        raise ValueError(f"Calendar is missing required columns: {columns}")
+
     business_calendar = calendar.loc[
         calendar["is_business_day"], ["date", "bd_index"]
     ].copy()
     business_calendar["date"] = pd.to_datetime(
-        business_calendar["date"]
+        business_calendar["date"], errors="raise"
     ).dt.normalize()
-    ltn = ltn.merge(
-        business_calendar.rename(
-            columns={"date": "ref_date", "bd_index": "ref_bd_index"}
-        ),
-        on="ref_date",
-        how="inner",
+    business_calendar = business_calendar.drop_duplicates(
+        ["date", "bd_index"]
+    ).sort_values("bd_index")
+
+    available = business_calendar.loc[
+        business_calendar["date"].isin(curve_dates)
+    ].copy()
+    current = available.rename(
+        columns={"date": "ref_date", "bd_index": "ref_bd_index"}
     )
-    next_rows = ltn[
-        ["isin", "ref_bd_index", "ref_date", "market_ytm", "market_pu"]
-    ].rename(
-        columns={
-            "ref_bd_index": "next_bd_index",
-            "ref_date": "next_ref_date",
-            "market_ytm": "next_market_ytm",
-            "market_pu": "next_market_pu",
-        }
+    following = available.rename(
+        columns={"date": "next_ref_date", "bd_index": "next_bd_index"}
     )
-    ltn["next_bd_index"] = ltn["ref_bd_index"] + 1
-    return ltn.merge(
-        next_rows,
-        on=["isin", "next_bd_index"],
+    current["next_bd_index"] = current["ref_bd_index"] + 1
+    pairs = current.merge(
+        following[["next_ref_date", "next_bd_index"]],
+        on="next_bd_index",
         how="inner",
-        validate="many_to_one",
+        validate="one_to_one",
+    )
+    start = pd.Timestamp(parameters.get("rolldown_start_date", "2020-01-01"))
+    end = pd.Timestamp(parameters.get("rolldown_end_date", "2026-12-31"))
+    pairs = pairs.loc[
+        pairs["ref_date"].between(start, end)
+        & pairs["next_ref_date"].le(end)
+    ].copy()
+    if pairs.empty:
+        return pairs[["ref_date", "next_ref_date"]]
+
+    pairs["month"] = pairs["ref_date"].dt.to_period("M")
+    return (
+        pairs.sort_values(["month", "ref_date"])
+        .groupby("month", as_index=False, sort=True)
+        .first()[["ref_date", "next_ref_date"]]
     )
 
 
@@ -70,93 +83,78 @@ def _targets(parameters: dict) -> list[RolldownTarget]:
     return result
 
 
-def _segment_mask(
-    frame: pd.DataFrame,
-    target: RolldownTarget,
-    short_end: int,
-    medium_end: int,
-) -> pd.Series:
-    tenor = frame["bd_to_maturity"]
-    if target.segment == "short":
-        return tenor.le(short_end)
-    if target.segment == "medium":
-        return tenor.gt(short_end) & tenor.le(medium_end)
-    return tenor.gt(medium_end)
-
-
-def _select_for_date(
-    frame: pd.DataFrame,
-    targets: list[RolldownTarget],
-    *,
-    short_end: int,
-    medium_end: int,
-) -> pd.DataFrame:
-    selected: list[pd.Series] = []
-    used_isins: set[str] = set()
-    for target in targets:
-        eligible = frame.loc[
-            _segment_mask(frame, target, short_end, medium_end)
-            & ~frame["isin"].astype(str).isin(used_isins)
-        ].copy()
-        if eligible.empty:
-            continue
-        eligible["target_distance"] = (
-            eligible["bd_to_maturity"] - target.target_bd
-        ).abs()
-        row = eligible.sort_values(
-            ["target_distance", "bd_to_maturity", "isin"]
-        ).iloc[0].copy()
-        row["tenor_segment"] = target.segment
-        row["target_bd"] = target.target_bd
-        selected.append(row)
-        used_isins.add(str(row["isin"]))
-    return pd.DataFrame(selected)
-
-
-def _monthly_sample(
+def _curve_points(
     pairs: pd.DataFrame,
-    curve_dates: pd.DatetimeIndex,
-    parameters: dict,
+    targets: list[RolldownTarget],
 ) -> pd.DataFrame:
-    start = pd.Timestamp(parameters.get("rolldown_start_date", "2020-01-01"))
-    end = pd.Timestamp(parameters.get("rolldown_end_date", "2026-12-31"))
-    eligible = pairs.loc[
-        pairs["ref_date"].between(start, end)
-        & pairs["ref_date"].isin(curve_dates)
-    ].copy()
-    eligible["month"] = eligible["ref_date"].dt.to_period("M")
-    targets = _targets(parameters)
-    short_end = int(parameters.get("rolldown_short_end_bd", 504))
-    medium_end = int(parameters.get("rolldown_medium_end_bd", 1260))
+    if pairs.empty:
+        return pd.DataFrame(
+            columns=[
+                "ref_date",
+                "next_ref_date",
+                "tenor_segment",
+                "target_bd",
+            ]
+        )
+    target_frame = pd.DataFrame(
+        {
+            "tenor_segment": [target.segment for target in targets],
+            "target_bd": [target.target_bd for target in targets],
+        }
+    )
+    return pairs.merge(target_frame, how="cross")
 
-    monthly: list[pd.DataFrame] = []
-    for _, month in eligible.groupby("month", sort=True):
-        candidates = [
-            _select_for_date(
-                day,
-                targets,
-                short_end=short_end,
-                medium_end=medium_end,
-            )
-            for _, day in month.groupby("ref_date", sort=True)
-        ]
-        candidates = [candidate for candidate in candidates if not candidate.empty]
-        if candidates:
-            best_size = max(len(candidate) for candidate in candidates)
-            monthly.append(
-                next(
-                    candidate
-                    for candidate in candidates
-                    if len(candidate) == best_size
-                )
-            )
-    if not monthly:
-        return pd.DataFrame()
-    return pd.concat(monthly, ignore_index=True)
+
+def _log_discount(
+    rates: np.ndarray,
+    tenors_bd: np.ndarray,
+    *,
+    business_days_per_year: int,
+) -> np.ndarray:
+    rates, tenors = np.broadcast_arrays(
+        np.asarray(rates, dtype=np.float64),
+        np.asarray(tenors_bd, dtype=np.float64),
+    )
+    result = np.full(rates.shape, np.nan, dtype=np.float64)
+    valid = (
+        np.isfinite(rates)
+        & np.isfinite(tenors)
+        & (rates > -1.0)
+        & (tenors > 0.0)
+        & (business_days_per_year > 0)
+    )
+    result[valid] = (
+        -(tenors[valid] / business_days_per_year)
+        * np.log1p(rates[valid])
+    )
+    return result
+
+
+def _rate_from_log_discount(
+    log_discount: np.ndarray,
+    tenors_bd: np.ndarray,
+    *,
+    business_days_per_year: int,
+) -> np.ndarray:
+    logs, tenors = np.broadcast_arrays(
+        np.asarray(log_discount, dtype=np.float64),
+        np.asarray(tenors_bd, dtype=np.float64),
+    )
+    result = np.full(logs.shape, np.nan, dtype=np.float64)
+    valid = (
+        np.isfinite(logs)
+        & np.isfinite(tenors)
+        & (tenors > 0.0)
+        & (business_days_per_year > 0)
+    )
+    result[valid] = np.expm1(
+        -logs[valid] * business_days_per_year / tenors[valid]
+    )
+    return result
 
 
 class RolldownCalculator:
-    """One-business-day LTN prediction with central-difference Taylor terms."""
+    """One-business-day curve transport with log-discount Taylor terms."""
 
     result_keys = ("rolldown_results", "rolldown_metrics")
 
@@ -165,81 +163,132 @@ class RolldownCalculator:
         context: EvaluationContext,
     ) -> dict[str, pd.DataFrame]:
         parameters = context.parameters
-        pairs = _repeated_ltn_pairs(
-            context.ltn_observations,
-            context.calendar,
+        business_days_per_year = int(
+            parameters.get("business_days_per_year", 252)
         )
-        sample = _monthly_sample(
-            pairs,
+        if business_days_per_year <= 0:
+            raise ValueError("business_days_per_year must be positive")
+
+        derivative_step = int(
+            parameters.get("curve_derivative_step_bd", 5)
+        )
+        if derivative_step <= 0:
+            raise ValueError("curve_derivative_step_bd must be positive")
+
+        targets = _targets(parameters)
+        required_tenors = {1}
+        for target in targets:
+            required_tenors.update(
+                {
+                    target.target_bd,
+                    target.target_bd + 1,
+                    target.target_bd - derivative_step,
+                    target.target_bd + derivative_step,
+                }
+            )
+        missing_tenors = sorted(
+            required_tenors.difference(context.curve.tenors)
+        )
+        if missing_tenors:
+            values = ", ".join(str(value) for value in missing_tenors)
+            raise ValueError(
+                f"Rolldown curve is missing required tenors: {values}"
+            )
+
+        pairs = _monthly_curve_pairs(
             context.curve.dates,
+            context.calendar,
             parameters,
         )
+        sample = _curve_points(pairs, targets)
         if sample.empty:
             return {
                 "rolldown_results": sample,
                 "rolldown_metrics": pd.DataFrame(),
             }
 
-        tenor = sample["bd_to_maturity"].astype(int).to_numpy()
-        rolled_tenor = tenor - 1
-        derivative_step = int(
-            parameters.get("curve_derivative_step_bd", 5)
-        )
+        target_tenor = sample["target_bd"].astype(int).to_numpy()
+        source_tenor = target_tenor + 1
         ref_date = sample["ref_date"]
-        rate_at_t = context.curve.lookup(ref_date, tenor)
-        rate_rolled_direct = context.curve.lookup(ref_date, rolled_tenor)
-        rate_plus = context.curve.lookup(ref_date, tenor + derivative_step)
-        rate_minus = context.curve.lookup(ref_date, tenor - derivative_step)
-        first_derivative = (
-            (rate_plus - rate_minus) / (2.0 * derivative_step)
+        next_ref_date = sample["next_ref_date"]
+
+        rate_at_target = context.curve.lookup(ref_date, target_tenor)
+        rate_at_source = context.curve.lookup(ref_date, source_tenor)
+        rate_at_one_day = context.curve.lookup(
+            ref_date,
+            np.ones(len(sample), dtype=int),
         )
-        second_derivative = (
-            (rate_plus - 2.0 * rate_at_t + rate_minus)
-            / derivative_step**2
+        rate_plus = context.curve.lookup(
+            ref_date, target_tenor + derivative_step
         )
-        rate_rolled_taylor = (
-            rate_at_t - first_derivative + 0.5 * second_derivative
+        rate_minus = context.curve.lookup(
+            ref_date, target_tenor - derivative_step
+        )
+        actual_rate_d1 = context.curve.lookup(
+            next_ref_date, target_tenor
         )
 
-        notional = float(parameters.get("notional", 1000.0))
-        bd_year = int(parameters.get("business_days_per_year", 252))
-        base_rolled_price = zero_coupon_price(
-            rate_at_t,
-            rolled_tenor,
-            notional=notional,
-            business_days_per_year=bd_year,
+        log_discount_at_target = _log_discount(
+            rate_at_target,
+            target_tenor,
+            business_days_per_year=business_days_per_year,
         )
-        bump = float(parameters.get("price_sensitivity_bump", 0.0001))
-        price_plus = zero_coupon_price(
-            rate_at_t + bump,
-            rolled_tenor,
-            notional=notional,
-            business_days_per_year=bd_year,
+        log_discount_at_source = _log_discount(
+            rate_at_source,
+            source_tenor,
+            business_days_per_year=business_days_per_year,
         )
-        price_minus = zero_coupon_price(
-            rate_at_t - bump,
-            rolled_tenor,
-            notional=notional,
-            business_days_per_year=bd_year,
+        log_discount_at_one_day = _log_discount(
+            rate_at_one_day,
+            np.ones(len(sample), dtype=int),
+            business_days_per_year=business_days_per_year,
         )
-        price_first_derivative = (
-            (price_plus - price_minus) / (2.0 * bump)
+        log_discount_plus = _log_discount(
+            rate_plus,
+            target_tenor + derivative_step,
+            business_days_per_year=business_days_per_year,
         )
-        price_second_derivative = (
-            (price_plus - 2.0 * base_rolled_price + price_minus)
-            / bump**2
+        log_discount_minus = _log_discount(
+            rate_minus,
+            target_tenor - derivative_step,
+            business_days_per_year=business_days_per_year,
         )
-        delta_rate = rate_rolled_taylor - rate_at_t
-        price_rolled_taylor = (
-            base_rolled_price
-            + price_first_derivative * delta_rate
-            + 0.5 * price_second_derivative * delta_rate**2
+        actual_log_discount_d1 = _log_discount(
+            actual_rate_d1,
+            target_tenor,
+            business_days_per_year=business_days_per_year,
         )
-        price_rolled_direct = zero_coupon_price(
-            rate_rolled_direct,
-            rolled_tenor,
-            notional=notional,
-            business_days_per_year=bd_year,
+
+        log_discount_first_derivative = (
+            (log_discount_plus - log_discount_minus)
+            / (2.0 * derivative_step)
+        )
+        log_discount_second_derivative = (
+            (
+                log_discount_plus
+                - 2.0 * log_discount_at_target
+                + log_discount_minus
+            )
+            / derivative_step**2
+        )
+        predicted_log_discount_d1_direct = (
+            log_discount_at_source - log_discount_at_one_day
+        )
+        predicted_log_discount_d1_taylor = (
+            log_discount_at_target
+            + log_discount_first_derivative
+            + 0.5 * log_discount_second_derivative
+            - log_discount_at_one_day
+        )
+        predicted_rate_d1_direct = _rate_from_log_discount(
+            predicted_log_discount_d1_direct,
+            target_tenor,
+            business_days_per_year=business_days_per_year,
+        )
+        predicted_rate_d1_taylor = _rate_from_log_discount(
+            predicted_log_discount_d1_taylor,
+            target_tenor,
+            business_days_per_year=business_days_per_year,
         )
 
         result = pd.DataFrame(
@@ -247,24 +296,42 @@ class RolldownCalculator:
                 "methodology": context.methodology,
                 "ref_date": sample["ref_date"],
                 "next_ref_date": sample["next_ref_date"],
-                "isin": sample["isin"].astype(str),
                 "tenor_segment": sample["tenor_segment"],
                 "target_bd": sample["target_bd"].astype(int),
-                "tenor_bd": tenor,
-                "rolled_tenor_bd": rolled_tenor,
-                "market_rate_d": sample["market_ytm"].astype(float),
-                "actual_rate_d1": sample["next_market_ytm"].astype(float),
-                "curve_rate_d": rate_at_t,
-                "predicted_rate_d1_direct": rate_rolled_direct,
-                "predicted_rate_d1_taylor": rate_rolled_taylor,
-                "curve_first_derivative": first_derivative,
-                "curve_second_derivative": second_derivative,
-                "actual_price_d1": sample["next_market_pu"].astype(float),
-                "predicted_price_d1_direct": price_rolled_direct,
-                "predicted_price_d1_taylor": price_rolled_taylor,
-                "price_first_derivative": price_first_derivative,
-                "price_second_derivative": price_second_derivative,
+                "source_tenor_bd": source_tenor,
+                "curve_rate_d": rate_at_target,
+                "actual_rate_d1": actual_rate_d1,
+                "predicted_rate_d1_direct": predicted_rate_d1_direct,
+                "predicted_rate_d1_taylor": predicted_rate_d1_taylor,
+                "log_discount_d": log_discount_at_target,
+                "actual_log_discount_d1": actual_log_discount_d1,
+                "predicted_log_discount_d1_direct": (
+                    predicted_log_discount_d1_direct
+                ),
+                "predicted_log_discount_d1_taylor": (
+                    predicted_log_discount_d1_taylor
+                ),
+                "log_discount_first_derivative": (
+                    log_discount_first_derivative
+                ),
+                "log_discount_second_derivative": (
+                    log_discount_second_derivative
+                ),
             }
+        )
+        base_reanchored_log_discount = (
+            log_discount_at_target - log_discount_at_one_day
+        )
+        result["log_discount_translation_direct"] = (
+            predicted_log_discount_d1_direct
+            - base_reanchored_log_discount
+        )
+        result["log_discount_translation_taylor"] = (
+            predicted_log_discount_d1_taylor
+            - base_reanchored_log_discount
+        )
+        result["log_discount_innovation"] = (
+            actual_log_discount_d1 - predicted_log_discount_d1_direct
         )
         result["rate_error_direct"] = (
             result["predicted_rate_d1_direct"] - result["actual_rate_d1"]
@@ -272,34 +339,95 @@ class RolldownCalculator:
         result["rate_error_taylor"] = (
             result["predicted_rate_d1_taylor"] - result["actual_rate_d1"]
         )
-        result["price_error_direct"] = (
-            result["predicted_price_d1_direct"] - result["actual_price_d1"]
+        result["log_discount_error_direct"] = (
+            result["predicted_log_discount_d1_direct"]
+            - result["actual_log_discount_d1"]
         )
-        result["price_error_taylor"] = (
-            result["predicted_price_d1_taylor"] - result["actual_price_d1"]
+        result["log_discount_error_taylor"] = (
+            result["predicted_log_discount_d1_taylor"]
+            - result["actual_log_discount_d1"]
+        )
+        result["taylor_approximation_error_rate"] = (
+            result["predicted_rate_d1_taylor"]
+            - result["predicted_rate_d1_direct"]
+        )
+        result["taylor_approximation_error_log_discount"] = (
+            result["predicted_log_discount_d1_taylor"]
+            - result["predicted_log_discount_d1_direct"]
         )
         result = result.replace([np.inf, -np.inf], np.nan).dropna(
             subset=[
                 "predicted_rate_d1_direct",
                 "predicted_rate_d1_taylor",
                 "actual_rate_d1",
-                "predicted_price_d1_direct",
-                "predicted_price_d1_taylor",
-                "actual_price_d1",
-                "price_first_derivative",
-                "price_second_derivative",
+                "predicted_log_discount_d1_direct",
+                "predicted_log_discount_d1_taylor",
+                "actual_log_discount_d1",
+                "log_discount_first_derivative",
+                "log_discount_second_derivative",
             ]
         )
         result = result.sort_values(
-                ["methodology", "ref_date", "target_bd"]
-            ).reset_index(drop=True)
+            ["methodology", "ref_date", "target_bd"]
+        ).reset_index(drop=True)
+
         metric_rows: list[dict] = []
         for segment, group in result.groupby(
             "tenor_segment", observed=True, sort=True
         ):
+            direct_rate_rmse = float(
+                np.sqrt(np.mean(np.square(group["rate_error_direct"])))
+            )
+            approximation_rate_rmse = float(
+                np.sqrt(
+                    np.mean(
+                        np.square(
+                            group["taylor_approximation_error_rate"]
+                        )
+                    )
+                )
+            )
+            approximation_log_discount_rmse = float(
+                np.sqrt(
+                    np.mean(
+                        np.square(
+                            group[
+                                "taylor_approximation_error_log_discount"
+                            ]
+                        )
+                    )
+                )
+            )
+            direct_translation = group[
+                "log_discount_translation_direct"
+            ].to_numpy()
+            taylor_translation = group[
+                "log_discount_translation_taylor"
+            ].to_numpy()
+            translation_denominator = float(
+                np.sum(np.square(direct_translation))
+            )
+            translation_residual = float(
+                np.sum(
+                    np.square(taylor_translation - direct_translation)
+                )
+            )
+            if translation_denominator > 0.0:
+                taylor_transport_fidelity = (
+                    1.0
+                    - translation_residual / translation_denominator
+                )
+            elif translation_residual == 0.0:
+                taylor_transport_fidelity = 1.0
+            else:
+                taylor_transport_fidelity = np.nan
+
             for prediction_method in ("direct", "taylor"):
                 rate_error = group[f"rate_error_{prediction_method}"]
-                price_error = group[f"price_error_{prediction_method}"]
+                log_discount_error = group[
+                    f"log_discount_error_{prediction_method}"
+                ]
+                is_taylor = prediction_method == "taylor"
                 metric_rows.append(
                     {
                         "methodology": context.methodology,
@@ -311,11 +439,37 @@ class RolldownCalculator:
                         ),
                         "rate_mae": float(np.mean(np.abs(rate_error))),
                         "rate_bias": float(np.mean(rate_error)),
-                        "price_rmse": float(
-                            np.sqrt(np.mean(np.square(price_error)))
+                        "log_discount_rmse": float(
+                            np.sqrt(
+                                np.mean(np.square(log_discount_error))
+                            )
                         ),
-                        "price_mae": float(np.mean(np.abs(price_error))),
-                        "price_bias": float(np.mean(price_error)),
+                        "log_discount_mae": float(
+                            np.mean(np.abs(log_discount_error))
+                        ),
+                        "log_discount_bias": float(
+                            np.mean(log_discount_error)
+                        ),
+                        "taylor_approximation_rmse_rate": (
+                            approximation_rate_rmse
+                            if is_taylor
+                            else np.nan
+                        ),
+                        "taylor_approximation_rmse_log_discount": (
+                            approximation_log_discount_rmse
+                            if is_taylor
+                            else np.nan
+                        ),
+                        "taylor_transport_fidelity": (
+                            taylor_transport_fidelity
+                            if is_taylor
+                            else np.nan
+                        ),
+                        "taylor_error_share_of_rate_rmse": (
+                            approximation_rate_rmse / direct_rate_rmse
+                            if is_taylor and direct_rate_rmse > 0.0
+                            else np.nan
+                        ),
                     }
                 )
         return {

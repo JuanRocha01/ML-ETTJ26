@@ -69,13 +69,10 @@ def evaluation_sample():
         "maximum_forward_rate": 1.0,
         "rolldown_start_date": "2020-01-01",
         "rolldown_end_date": "2020-12-31",
-        "rolldown_short_end_bd": 6,
-        "rolldown_medium_end_bd": 12,
         "rolldown_short_targets_bd": [5],
         "rolldown_medium_targets_bd": [8, 10],
         "rolldown_long_targets_bd": [15],
         "curve_derivative_step_bd": 1,
-        "price_sensitivity_bump": 0.0001,
     }
     return {
         "curve": curve,
