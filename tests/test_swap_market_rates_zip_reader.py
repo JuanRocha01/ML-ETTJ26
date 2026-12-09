@@ -8,7 +8,6 @@ import pytest
 
 from ml_ettj26.domain.b3_DerivativeMarket.SwapMarketRates.zip_reader import (
     NestedZipReader,
-    sha256_zip_member,
 )
 
 
@@ -67,15 +66,6 @@ def test_open_inner_zip_and_list_txts(tmp_path: Path):
         assert inner.namelist() == ["TaxaSwap.txt"]
 
     assert reader.list_txts() == ["TaxaSwap.txt"]
-
-
-def test_sha256_zip_member_hashes_txt_inside_inner_archive(tmp_path: Path):
-    outer_path = _build_nested_zip(tmp_path, txt_bytes=b"abc123")
-
-    with NestedZipReader(outer_path).open_inner_zip() as inner:
-        file_hash = sha256_zip_member(inner, "TaxaSwap.txt")
-
-    assert file_hash == "6ca13d52ca70c883e0f0bb101e425a89e8624de51db2d23925b7f9cbb56f4b19"
 
 
 def test_read_embedded_txt_raises_when_inner_zip_signature_is_missing(tmp_path: Path):

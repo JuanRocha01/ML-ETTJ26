@@ -48,7 +48,7 @@ Thumbs.db
 data/**
 
 # Se você usa .gitkeep para manter estrutura:
-!data/**/.gitkeep
+*data
 !data/06_models/
 !data/06_models/factory_curve/
 !data/06_models/factory_curve/nelson_siegel/
@@ -75,3 +75,5 @@ conf/**/local/
 ##########################################
 *.log
 *.tar
+*.agents
+*graphify-out
